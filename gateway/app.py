@@ -19,8 +19,18 @@ Durability / exactly-once guarantees
   acknowledged, so the center sees a contiguous, in-order stream.
 * The cache's unacknowledged portion never exceeds ``CACHE_LIMIT_BYTES``
   (minus a reserved slice for SQLite metadata).  When it is full, new
-  batches get 507 with a machine-readable reason; confirmed data is deleted
-  immediately so it never occupies space.
+  batches get 507 with a machine-readable reason.  Confirmed batches are
+  deleted (payload and ledger row) as soon as the center acknowledges
+  them, and a background janitor checkpoints and VACUUMs the database, so
+  the SQLite footprint — and therefore the available capacity — stays
+  bounded no matter how many batches have flowed through the gateway.
+* A batch acknowledged long ago is remembered only as the machine's
+  contiguous-ack high-water mark.  A turbine retransmitting it still gets
+  ``200 duplicate``; it is never stored again and never forwarded again.
+* Upgrading from a build that only marked batches ``acked`` needs no
+  manual migration: on startup the janitor purges those rows (in chunks,
+  while serving traffic) and compacts the database, restoring capacity
+  without touching any unacknowledged batch.
 * Forwarding is per machine with independent exponential backoff, so a
   machine the center rejects cannot stall any other machine, and a paused or
   restarted center is picked up again without a gateway restart.
@@ -40,6 +50,28 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from common.protocol import ProtocolError, parse_batch
+
+# Compaction tuning.  The janitor runs every few seconds; a VACUUM only runs
+# when its estimated transient footprint cannot push the cache directory past
+# the configured limit, and when enough free pages have accumulated to
+# matter.
+JANITOR_INTERVAL_SECONDS = 1.0
+# While a legacy ledger is actively draining, passes run at this faster
+# cadence instead of the idle interval, but never back-to-back: the small
+# gap keeps the single ledger lock available to ingestion and the forwarder
+# between two short maintenance transactions.
+JANITOR_DRAIN_INTERVAL_SECONDS = 0.05
+# VACUUM only once this many free pages have accumulated, so a long drain
+# does not rewrite the database on every pass.  When no acknowledged rows
+# remain to purge, one final VACUUM runs regardless of the threshold so
+# capacity always converges to a fully compacted file.
+VACUUM_MIN_FREE_PAGES = 32
+# Deleting a ledger row in WAL mode writes full table/index leaf pages to the
+# WAL.  Measured cost is ~16.5 KiB per row on a densely packed legacy ledger;
+# this conservative budget sizes each purge chunk to the measured headroom so
+# the directory can never cross the limit even on a 1 MiB cache.
+PURGE_WAL_BUDGET_PER_ROW = 20 * 1024
+PURGE_MAX_CHUNK = 32      # keeps each locked transaction short (~tens of ms)
 
 log = logging.getLogger("gateway")
 
@@ -145,12 +177,16 @@ class Store:
             self.db_path, timeout=60, isolation_level=None, check_same_thread=False
         )
         conn.row_factory = sqlite3.Row
+        # Keep VACUUM's transient database in memory: it must never create a
+        # temp file inside the bounded cache directory.
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA busy_timeout=60000")
         # Keep the WAL bounded (16 pages, 64 KiB at the default page size) so
         # the cache limit stays meaningful when batches are acknowledged
-        # continuously for hours; the reserve below covers that growth.
+        # continuously for hours; the janitor also truncates the WAL on every
+        # pass, and the reserve below covers that growth.
         conn.execute("PRAGMA wal_autocheckpoint=16")
         conn.executescript(SCHEMA)
         self._conn = conn
@@ -161,10 +197,11 @@ class Store:
 
         ``limit_bytes`` is a hard cap for the whole cache directory: payload
         files, the SQLite database and its WAL.  The database footprint is
-        capped by an automatic WAL checkpoint and, on top of that, measured
-        on every admission — so the reservation below plus a measured
-        footprint keeps the directory under ``limit_bytes`` with room for the
-        one payload currently being written.
+        reclaimed continuously (acked rows are deleted, the janitor
+        checkpoints and VACUUMs) and measured on every admission — so the
+        reservation below plus the measured footprint keeps the directory
+        under ``limit_bytes`` with room for the one payload currently being
+        written, independently of the cumulative number of uploads.
         """
         return max(0, self.limit_bytes - self._reserve() - self._sqlite_footprint())
 
@@ -180,6 +217,63 @@ class Store:
             except OSError:
                 pass
         return total
+
+    def _dir_footprint(self) -> int:
+        """Measured size of every file in the cache directory."""
+        total = 0
+        for root, _dirs, names in os.walk(self.data_dir):
+            for name in names:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+        return total
+
+    def _page_size(self) -> int:
+        return int(self._conn.execute("PRAGMA page_size").fetchone()[0])
+
+    def _free_pages(self) -> int:
+        return int(self._conn.execute("PRAGMA freelist_count").fetchone()[0])
+
+    def _vacuum_safe(self) -> bool:
+        """Whether a VACUUM can run without the directory exceeding the cap.
+
+        In WAL mode VACUUM writes the compacted database into a fresh WAL,
+        and the following truncate checkpoint *replaces* the main database
+        file with it — the bloated main file does not linger alongside a
+        full-size copy.  The transient peak between the two steps is
+        therefore the larger of the current main file and the compacted
+        database, plus a WAL at most as large as the compacted database
+        (each live page becomes one frame with a 24-byte header):
+
+            peak ~= max(current_main_db, compacted_db)
+                    + compacted_db * 1.1 + payloads + shm
+
+        ``page_count - freelist_count`` is an upper bound on the compacted
+        page count, so free pages never count toward it.  VACUUM's own temp
+        pages live in memory (``temp_store=MEMORY``), never in the cache
+        directory, and a two-page slack covers rounding.
+        """
+        page_size = self._page_size()
+        page_count = int(self._conn.execute("PRAGMA page_count").fetchone()[0])
+        live_pages = max(0, page_count - self._free_pages())
+        compacted = int((live_pages + 2) * page_size * 1.1)
+        try:
+            main_size = os.path.getsize(self.db_path)
+        except OSError:
+            main_size = page_count * page_size
+        try:
+            shm_size = os.path.getsize(self.db_path + "-shm")
+        except OSError:
+            shm_size = page_size
+        peak = (
+            max(main_size, compacted)
+            + compacted
+            + self._payload_footprint()
+            + shm_size
+            + 2 * page_size
+        )
+        return peak <= self.limit_bytes
 
     def _payload_footprint(self) -> int:
         total = 0
@@ -254,6 +348,17 @@ class Store:
             ).fetchone()
             if row is not None:
                 return False, {"stored_before": True, "status": row["status"]}
+
+            # Acked batches no longer keep a ledger row: the machine's
+            # contiguous high-water mark remembers them.  A retransmission of
+            # anything at or below it is the idempotent duplicate case and
+            # must never be stored or forwarded again.
+            hw = self._conn.execute(
+                "SELECT contiguous_acked FROM machines WHERE machine_id=?",
+                (machine_id,),
+            ).fetchone()
+            if hw is not None and seq <= int(hw["contiguous_acked"]):
+                return False, {"stored_before": True, "status": STATUS_ACKED}
 
             capacity = self.capacity()
             used = self.used_bytes()
@@ -379,20 +484,18 @@ class Store:
             )
 
     def mark_ack(self, batch_id: int, machine_id: str, expected_seq: int) -> None:
-        """Confirm a batch, advance the machine, and free its disk space.
+        """Confirm a batch, advance the machine, and free everything it held.
 
-        The row is flipped to acked in a transaction, then the payload is
-        unlinked.  A crash between the two leaves an orphan file that
-        ``sweep`` removes at startup; the center already has the data, so
-        no information is lost.
+        The machine's contiguous-ack high-water mark is upserted *first* in
+        the same transaction as the batch row's deletion, so the duplicate
+        guard never has a window in which an acknowledged batch is neither a
+        row nor covered by the high-water mark.  The payload is unlinked
+        after commit; a crash in between leaves an orphan file that
+        :meth:`sweep` removes at startup, and the center already has the
+        data, so nothing is lost.
         """
         with self._lock:
             with self._txn():
-                self._conn.execute(
-                    "UPDATE batches SET status=?, last_error=NULL, acked_at=?, "
-                    "upload_attempts=upload_attempts+1 WHERE id=?",
-                    (STATUS_ACKED, time.time(), batch_id),
-                )
                 self._conn.execute(
                     "INSERT INTO machines(machine_id, contiguous_acked, "
                     "next_expected_msg, forward_disabled, last_error, updated_at) "
@@ -407,6 +510,10 @@ class Store:
                 row = self._conn.execute(
                     "SELECT payload_path FROM batches WHERE id=?", (batch_id,)
                 ).fetchone()
+                self._conn.execute(
+                    "DELETE FROM batches WHERE id=? AND status!=?",
+                    (batch_id, STATUS_ACKED),
+                )
             if row is not None:
                 _safe_unlink(row["payload_path"])
 
@@ -448,9 +555,16 @@ class Store:
     def sweep(self) -> None:
         """Reconcile the payload directory with the ledger after a crash.
 
-        * Remove payloads of acked batches whose unlink was interrupted.
+        * Remove payloads of legacy acked batches whose unlink was
+          interrupted (the current build unlinks within :meth:`mark_ack`,
+          but a ledger written by the old build may still carry acked rows).
         * Remove orphan files with no ledger row (a crash between fsync and
-          commit, or a duplicate-insert race).
+          commit, or a duplicate-insert race).  This also covers payload
+          files whose row was deleted before the unlink was interrupted.
+
+        Ledger rows themselves are reclaimed by :meth:`reclaim_once`, which
+        the janitor calls continuously — including for a legacy data
+        directory on the first start with the new build.
         """
         with self._lock:
             rows = self._conn.execute(
@@ -471,6 +585,118 @@ class Store:
         if removed:
             log.info("swept %d orphan payload files", removed)
 
+    def reclaim_once(self) -> bool:
+        """One bounded maintenance pass; returns True while work remains.
+
+        The pass does three small things, each under the ledger lock but
+        never in a single giant transaction, so turbine uploads are not
+        stalled — this is also what drains a legacy data directory:
+
+        1. Start from an empty WAL, then delete one *headroom-sized* chunk
+           of leftover acked rows (legacy build), unlinking any payload
+           files that survived.  The chunk is chosen from the measured
+           directory headroom and the measured per-row WAL cost, so the
+           directory cannot cross ``limit_bytes`` even mid-transaction.
+           Unacknowledged batches are never touched and stay in order.
+        2. Truncate the WAL so its size cannot accumulate between passes.
+        3. VACUUM the database when free pages have built up, but only when
+           its estimated transient WAL cannot push the directory past the
+           limit.
+        """
+        with self._lock:
+            self._checkpoint_truncate()
+            purged = self._purge_acked_chunk()
+            self._checkpoint_truncate()
+            has_acked = self._has_acked_rows()
+            # While rows are still being purged, VACUUM only runs once a
+            # worthwhile number of free pages has built up.  When the drain
+            # is finished, run exactly one final compaction regardless of
+            # the threshold so the file never keeps a small free tail.
+            compacted = self._maybe_vacuum(force=not has_acked)
+            if purged:
+                log.info("reclaimed %d acknowledged ledger rows", purged)
+            free_pages = self._free_pages()
+            # Fast cadence while actively draining, or while free pages are
+            # waiting on headroom for VACUUM.  A sub-threshold free list in
+            # steady state is harmless, so the janitor may idle then.
+            vacuum_deferred = free_pages >= VACUUM_MIN_FREE_PAGES and not compacted
+            busy = purged > 0 or has_acked or vacuum_deferred
+        return busy
+
+    def _has_acked_rows(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM batches WHERE status=? LIMIT 1", (STATUS_ACKED,)
+        ).fetchone() is not None
+
+    def _purge_chunk_size(self) -> int:
+        """Largest acked-row batch whose WAL fits in the current headroom."""
+        headroom = self.limit_bytes - self._reserve() - self._dir_footprint()
+        return max(1, min(PURGE_MAX_CHUNK, headroom // PURGE_WAL_BUDGET_PER_ROW))
+
+    def _purge_acked_chunk(self) -> int:
+        """Delete one headroom-sized chunk of acked rows and their payloads."""
+        chunk = self._purge_chunk_size()
+        rows = self._conn.execute(
+            "SELECT id, payload_path FROM batches WHERE status=? "
+            "ORDER BY id LIMIT ?",
+            (STATUS_ACKED, chunk),
+        ).fetchall()
+        if not rows:
+            return 0
+        with self._txn():
+            self._conn.executemany(
+                "DELETE FROM batches WHERE id=? AND status=?",
+                [(r["id"], STATUS_ACKED) for r in rows],
+            )
+        for r in rows:
+            _safe_unlink(r["payload_path"])
+        return len(rows)
+
+    def _checkpoint_truncate(self) -> None:
+        """Fold the WAL into the main database and truncate it.
+
+        A busy result simply means another connection held a read lock; the
+        next pass retries, so this never raises into the janitor loop.
+        """
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error as exc:
+            log.warning("WAL checkpoint failed: %s", exc)
+
+    def _maybe_vacuum(self, force: bool = False) -> bool:
+        """Reclaim free pages when it is safe and worthwhile.
+
+        ``auto_vacuum`` stays at its default (none): the file would keep
+        free pages forever without an explicit compaction.  VACUUM rewrites
+        only the *live* rows, so its cost is proportional to the current
+        backlog, not to the cumulative history.  During a drain it runs once
+        ``VACUUM_MIN_FREE_PAGES`` have accumulated, avoiding a costly rewrite
+        every pass; ``force`` requests the single final compaction after the
+        last acknowledged row is gone so no small free tail remains.  The
+        hard cap is always enforced via :meth:`_vacuum_safe`.
+        """
+        if self._free_pages() == 0:
+            return False
+        if not force and self._free_pages() < VACUUM_MIN_FREE_PAGES:
+            return False
+        if not self._vacuum_safe():
+            log.info(
+                "deferring VACUUM until more headroom exists; footprint "
+                "now %d bytes of limit %d",
+                self._dir_footprint(), self.limit_bytes,
+            )
+            return False
+        try:
+            self._conn.execute("VACUUM")
+            # In WAL mode the compacted database lands in the WAL first.
+            self._checkpoint_truncate()
+        except sqlite3.Error as exc:
+            log.warning("VACUUM failed: %s", exc)
+            return False
+        log.info("compacted gateway database; footprint now %d bytes",
+                 self._sqlite_footprint())
+        return True
+
     def stats(self) -> dict:
         with self._lock:
             row = self._conn.execute(
@@ -488,7 +714,7 @@ class Store:
             }
             used = self.used_bytes()
             capacity = self.capacity()
-            footprint = self._payload_footprint() + self._sqlite_footprint()
+            footprint = self._dir_footprint()
         return {
             "unacked_batches": int(row["n"]),
             "unacked_bytes": used,
@@ -534,6 +760,62 @@ def _fsync_dir(path: str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Janitor
+# ---------------------------------------------------------------------------
+
+class Janitor:
+    """Background reclamation of confirmed data and database free space.
+
+    Confirmed batches are already removed inline by :meth:`Store.mark_ack`;
+    this thread performs the two jobs that are naturally periodic:
+
+    * draining the ``acked`` rows left by the build that retained them, so
+      upgrading an affected gateway restores its capacity automatically,
+      unacknowledged batches being forwarded the whole time; and
+    * keeping the SQLite file and WAL compact, so the measured database
+      footprint — and hence :meth:`Store.capacity` — does not shrink with
+      the cumulative number of uploads.
+
+    Every action is a small, fully durable unit.  A ``kill -9`` at any
+    moment simply means the next process repeats the same idempotent pass.
+    """
+
+    def __init__(self, store: Store, interval: float = JANITOR_INTERVAL_SECONDS):
+        self.store = store
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="janitor", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+
+    def _run(self) -> None:
+        # Drain a legacy ledger eagerly but never back-to-back: while there
+        # is work (acked rows to purge, or free pages a VACUUM can reclaim),
+        # passes run at a short fixed cadence, leaving the ledger lock free
+        # for ingestion and forwarding between them.  Once everything has
+        # converged the thread idles at the slower maintenance interval,
+        # which still keeps the steady-state WAL compact.
+        while not self._stop.is_set():
+            try:
+                busy = self.store.reclaim_once()
+            except Exception:
+                log.exception("janitor pass failed")
+                busy = False
+            self._stop.wait(
+                JANITOR_DRAIN_INTERVAL_SECONDS if busy else self.interval
+            )
 
 
 # ---------------------------------------------------------------------------

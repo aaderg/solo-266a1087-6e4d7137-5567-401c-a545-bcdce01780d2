@@ -439,5 +439,135 @@ class TestCrashConsistency(unittest.TestCase):
         c.wait_until(lambda: c.center_ledger("WT05") == list(range(1, 11)), timeout=30)
 
 
+class TestUpgradeInPlace(unittest.TestCase):
+    """The reported incident: a gateway whose ledger retained every
+    acknowledged batch until its SQLite file crowded out the 1 MiB cache.
+
+    The fix must upgrade such a data directory in place: unacknowledged
+    batches are still delivered in order, very old retransmissions stay
+    idempotent duplicates, uploads keep working throughout, and the usable
+    capacity recovers and stays independent of cumulative uploads.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="windupgrade-")
+        self.cluster = Cluster(self.tmp, cache_limit=1024 * 1024)
+
+    def tearDown(self):
+        try:
+            self.cluster.stop()
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_bloated_legacy_dir_recovers_without_losing_unacked_data(self):
+        c = self.cluster
+        from tests.test_reclaim import build_legacy_dir, seed_center_ledger
+
+        acked = 900
+        # Fabricate the old build's data directory before starting anything:
+        # thousands of retained acked rows plus a few unacknowledged batches
+        # with real payloads that must not be lost.
+        build_legacy_dir(
+            c.gateway_dir,
+            acked_per_machine=acked,
+            unacked={"WT01": [acked + 1, acked + 2],
+                     "WT04": [acked + 1]},
+        )
+        # The center already holds every previously-acknowledged seq.
+        seed_center_ledger(c.center_dir, acked)
+        c.start_center()
+        c.start_gateway()
+
+        # Capacity is visibly degraded by the retained legacy rows at first.
+        stats = c.gateway_stats()
+        self.assertLess(stats["capacity_bytes"], c.cache_limit // 2)
+
+        # A very old, long-acknowledged batch retransmitted during cleanup
+        # is still an idempotent duplicate: never re-stored or re-forwarded.
+        code, body = c.ingest("WT01", 123)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["duplicate"])
+
+        # The unacknowledged batches survive the upgrade and reach the center
+        # exactly once and in per-machine order (acked seqs 1..900 already
+        # exist there, so the completed ledger is a contiguous sequence).
+        c.wait_until(
+            lambda: c.center_ledger("WT01") == list(range(1, acked + 3)),
+            timeout=60, message="WT01 unacked batches delivered in order",
+        )
+        c.wait_until(
+            lambda: c.center_ledger("WT04") == list(range(1, acked + 2)),
+            timeout=60, message="WT04 unacked batch delivered",
+        )
+        # The center ledger contains no duplicate seqs.
+        ledger = c.center_ledger("WT01")
+        self.assertEqual(len(ledger), len(set(ledger)))
+
+        # Reclaim eventually restores most of the capacity while new uploads
+        # continue to be accepted the whole time.
+        def recovered():
+            s = c.gateway_stats()
+            return s["capacity_bytes"] > c.cache_limit * 3 // 4
+        c.wait_until(recovered, timeout=90, message="capacity recovered")
+
+        # Uploads keep flowing after recovery and stay bounded.
+        for seq in range(acked + 3, acked + 43):
+            code, body = c.ingest("WT01", seq)
+            self.assertIn(code, (200, 202), body)
+        c.wait_until(
+            lambda: c.center_ledger("WT01") == list(range(1, acked + 43)),
+            timeout=60, message="post-recovery batches delivered in order",
+        )
+        c.wait_until(
+            lambda: c.gateway_stats()["unacked_batches"] == 0,
+            timeout=30, message="cache drained again",
+        )
+        stats = c.gateway_stats()
+        self.assertGreater(stats["capacity_bytes"], c.cache_limit * 3 // 4)
+        self.assertLessEqual(stats["cached_dir_bytes"], c.cache_limit)
+
+    def test_sigkill_during_upgrade_preserves_invariants(self):
+        c = self.cluster
+        from tests.test_reclaim import build_legacy_dir, seed_center_ledger
+
+        acked = 600
+        build_legacy_dir(
+            c.gateway_dir,
+            acked_per_machine=acked,
+            unacked={"WT02": [acked + 1, acked + 2, acked + 3]},
+        )
+        seed_center_ledger(c.center_dir, acked)
+        c.start_center()
+        c.start_gateway()
+
+        # Wait until reclamation has measurably begun (capacity climbing),
+        # bounded so the test never hangs, then hard-kill mid-cleanup and
+        # restart twice on the same volume.
+        initial = c.gateway_stats()["capacity_bytes"]
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if c.gateway_stats()["capacity_bytes"] > initial + 64 * 1024:
+                break
+            time.sleep(0.1)
+        c.gateway.kill9()
+        c.gateway = None
+        c.start_gateway()
+        c.gateway.kill9()
+        c.gateway = None
+        c.start_gateway()
+
+        c.wait_until(
+            lambda: c.center_ledger("WT02") == list(range(1, acked + 4)),
+            timeout=90, message="all WT02 batches delivered after crashes",
+        )
+        c.wait_until(
+            lambda: c.gateway_stats()["capacity_bytes"]
+            > c.cache_limit * 3 // 4,
+            timeout=90, message="capacity still recovers after crashes",
+        )
+        stats = c.gateway_stats()
+        self.assertLessEqual(stats["cached_dir_bytes"], c.cache_limit)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ import signal
 import sys
 import threading
 
-from gateway.app import Forwarder, Store, serve
+from gateway.app import Forwarder, Janitor, Store, serve
 
 
 def _atomic_write_status(path: str) -> None:
@@ -42,6 +42,11 @@ def main() -> int:
 
     store = Store(data_dir, limit, machine_share=machine_share)
     store.sweep()
+    janitor = Janitor(
+        store,
+        interval=float(os.environ.get("JANITOR_INTERVAL_SECONDS", "1.0")),
+    )
+    janitor.start()
     forwarder = Forwarder(
         store,
         center_url,
@@ -73,6 +78,7 @@ def main() -> int:
     stop.wait()
     server.shutdown()
     forwarder.stop()
+    janitor.stop()
     logging.info("gateway stopped")
     return 0
 
